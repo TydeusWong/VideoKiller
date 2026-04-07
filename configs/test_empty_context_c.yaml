@@ -1,0 +1,77 @@
+output:
+  root_dir: outputs
+  workflow_json: workflow_test.json
+  workflow_md: workflow_test.md
+
+llm:
+  active_provider: aliyun
+  gemini:
+    base_url: https://api.ourzhishi.top/v1
+    api_key: ${GEMINI_API_KEY}
+    api_key_env: GEMINI_API_KEY
+    models:
+      text: gemini-3.1-pro-preview-all
+  aliyun:
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: ${DASHSCOPE_API_KEY}
+    api_key_env: DASHSCOPE_API_KEY
+    models:
+      text: qwen-plus
+
+module_c:
+  input:
+    transcript_file: transcript.jsonl
+    supplemental_file: supplemental_context_empty.json
+    hierarchy_file: hierarchy.json
+  output:
+    write_branch_variant: false
+  generation:
+    temperature: 0.2
+    max_output_tokens: 20000
+    transcript_max_chars: 18000
+    context_max_chars: 12000
+    allow_fallback: false
+  prompt:
+    system: "你是一位教程总结专家，擅长将复杂演示提炼为清晰、可复习、可执行的学习笔记。你忠实地反映材料信息，可以进行结构性总结，但不得添加新事实。可以做为了句子通顺的润色。"
+    user_template: |
+      你将收到一个教程视频的句级转录文本（含时间戳）以及视觉理解的补充材料（含动作细节、物体位置信息、视觉发现等）（本次分支：{branch}）。
+      请基于全部证据，忠实地输出结构化教程笔记，要求覆盖完整流程、突出重点细节，并保持时间可回看。不要在该忠实的地方做推理。
+      你需要将材料里的信息分为大的章节和小的步骤。优先使用转录文本构建结构，视觉信息仅用于补充动作细节，不得主导章节划分。
+
+      【句级转录 transcript.jsonl（展平）】
+      {transcript_lines}
+
+      【补充材料（JSON）】
+      {context_json}
+
+      请只输出 JSON 对象，格式必须为：
+      {
+        "chapters": [
+          {
+            "id": "ch_01",
+            "title": "章节标题",
+            "summary": "本章目标：...",
+            "start_time": 0.0,
+            "end_time": 0.0,
+            "step_ids": ["st_001"]
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_001",
+            "title": "步骤标题",
+            "start_time": 0.0,
+            "end_time": 0.0,
+            "concise": "1句动作指令",
+            "verbose": "2-3句详细描述，包含条件、细节、重点、注意事项、常见错误，不要出现seg、frame等信息"
+          }
+        ]
+      }
+
+      约束：
+      1) 每个章节必须有1句摘要，强调“本章目标”；
+      2) 每个步骤必须同时给出 concise 与 verbose；
+      3) 时间戳必须尽量与输入证据对齐；
+      4) 仅输出 JSON，不要输出其它说明。
+      5) 所有输出内容必须能在输入材料（包含句级转录和补充材料）中找到明确对应的证据（逐句或语义等价）。
+      6) 禁止基于常识、经验或专业知识补充细节。

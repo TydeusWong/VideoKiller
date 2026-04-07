@@ -1,0 +1,193 @@
+project:
+  name: VideoKiller
+  python_version: "3.11"
+
+input:
+  max_video_minutes: 20
+  preferred_video_minutes: 15
+  supported_formats:
+    - mp4
+    - mov
+
+pipeline:
+  frame_sample_fps: 1.0
+  keyframe_fusion_strategy: intersection # intersection | union
+  asr_engine: funasr
+  clip_model_name: openai/clip-vit-base-patch32
+  dino_model_name: facebook/dinov2-base
+  clip_similarity_threshold: 0.96
+  dino_similarity_threshold: 0.97
+  device: cpu
+  funasr_model: paraformer-zh
+  funasr_vad_model: fsmn-vad
+  funasr_punc_model: ct-punc
+  funasr_spk_model: cam++
+
+ingest:
+  audio:
+    sample_rate: 16000
+    channels: 1
+    codec: pcm_s16le
+
+budget:
+  initial:
+    api_calls_max: 120
+    total_tokens_max: 1200000
+    wall_time_minutes_max: 25
+  target:
+    api_calls_max: 60
+    total_tokens_max: 600000
+    wall_time_minutes_max: 12
+
+output:
+  root_dir: outputs
+  workflow_json: workflow.json
+  workflow_md: workflow.md
+  assets_dir: assets
+
+llm:
+  active_provider: aliyun
+  gemini:
+    enabled: true
+    provider: openai_compatible
+    base_url: https://api.ourzhishi.top/v1
+    api_key: ${GEMINI_API_KEY}
+    # Read from .env / environment variable GEMINI_API_KEY.
+    api_key_env: GEMINI_API_KEY
+    models:
+      text: gemini-3.1-pro-preview-all
+      vision: gemini-3.1-pro-preview-all
+  aliyun:
+    enabled: true
+    provider: dashscope
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: ${DASHSCOPE_API_KEY}
+    # Read from .env / environment variable DASHSCOPE_API_KEY.
+    api_key_env: DASHSCOPE_API_KEY
+    models:
+      text: qwen-plus
+      vision: qwen-vl-max
+
+module_d:
+  enabled: true
+  input:
+    transcript_file: transcript.jsonl
+    keyframes_file: keyframes.json
+  output:
+    supplemental_file: supplemental_context.json
+    d1_llm_raw_file: d1_llm_raw.json
+  d1:
+    temperature: 0.2
+    max_output_tokens: 20000
+    request_timeout_sec: 120
+    transcript_max_chars: 18000
+    fallback_need_count: 6
+    prompt:
+      system: "你是视频教程理解辅助专家。你的任务是只根据带时间戳的录音转写，识别哪些信息必须从视频画面补充才能完整理解教程，并优先覆盖指定触发场景。"
+      user_template: |
+        下面是 transcript.jsonl 展平后的句级内容，每行都包含 segment_id 与时间区间：
+        {transcript_lines}
+
+        请识别“必须依赖视觉模态补充”的信息需求，优先覆盖以下触发场景：
+        1) 出现指示代词：如“这里/那里/这个/那个/如下/上面/下面”等；
+        2) 提及明确动作：如“点击/拖动/旋转/按下/抬手/下蹲/推举”等；
+        3) 提及明确方位或空间关系：如“左侧/右侧/前后/上下/靠近/重叠/对齐”等；
+        4) 提及幅度或精度：如“大一点/小一点/约30度/对齐到刻度/精确到某位置”等；
+        5) 其他需要视觉辅助理解的情况（例如仅靠语音无法判断对象、姿势、顺序、位置）。
+
+        请输出 JSON 对象，格式必须是：
+        {
+          "items": [
+            {
+              "need_id": "N01",
+              "trigger_type": "指示代词|明确动作|空间关系|幅度精度|其他视觉补充",
+              "missing_info": "缺失的画面信息",
+              "reason": "为什么仅靠语音无法完整理解",
+              "anchor_timestamp": 12.3,
+              "time_window": {"before_sec": 4.0, "after_sec": 4.0},
+              "expected_visual_evidence": "希望在画面里看到的证据",
+              "low_confidence": false
+            }
+          ]
+        }
+
+        要求：
+        1) anchor_timestamp 必须与 transcript 中时间一致或接近；
+        2) 每项必须可被后续检索帧并验证；
+        3) 优先覆盖上面 5 类触发场景，且不得遗漏明显命中项；
+        4) 若同一句命中多类，选择最主要触发类型写入 trigger_type；
+        5) 仅输出 JSON，不要输出任何额外说明文字。
+  d2:
+    default_window_before_sec: 4.0
+    default_window_after_sec: 4.0
+    uniform_offsets_sec: [-4.0, -2.0, 0.0, 2.0, 4.0]
+    prefer_keyframes: true
+  d3:
+    enabled: true
+    temperature: 0.2
+    request_timeout_sec: 600
+    max_images_per_need: 5
+    max_output_tokens: 700
+    transcript_context_max_chars: 2500
+    transcript_local_before_sec: 8.0
+    transcript_local_after_sec: 8.0
+    transcript_local_max_chars: 2200
+
+module_c:
+  enabled: true
+  input:
+    transcript_file: transcript.jsonl
+    hierarchy_file: hierarchy.json
+    supplemental_file: supplemental_context.json
+  output:
+    write_branch_variant: true
+  generation:
+    temperature: 0.2
+    max_output_tokens: 20000
+    transcript_max_chars: 18000
+    context_max_chars: 120000
+    allow_fallback: false
+  prompt:
+    system: "你是一位教程总结专家，擅长将复杂演示提炼为清晰、可复习、可执行的学习笔记。你忠实地反映材料信息，可以进行结构性总结，但不得添加新事实。可以做为了句子通顺的润色。"
+    user_template: |
+      你将收到一个教程视频的句级转录文本（含时间戳）以及视觉理解的补充材料（含动作细节、物体位置信息、视觉发现等）（本次分支：{branch}）。
+      请基于全部证据，忠实地输出结构化教程笔记，要求覆盖完整流程、突出重点细节，并保持时间可回看。不要在该忠实的地方做推理。
+      你需要将材料里的信息分为大的章节和小的步骤。优先使用转录文本构建结构，视觉信息仅用于补充动作细节，不得主导章节划分。
+
+      【句级转录 transcript.jsonl（展平）】
+      {transcript_lines}
+
+      【补充材料（JSON）】
+      {context_json}
+
+      请只输出 JSON 对象，格式必须为：
+      {
+        "chapters": [
+          {
+            "id": "ch_01",
+            "title": "章节标题",
+            "summary": "本章目标：...",
+            "start_time": 0.0,
+            "end_time": 0.0,
+            "step_ids": ["st_001"]
+          }
+        ],
+        "steps": [
+          {
+            "id": "st_001",
+            "title": "步骤标题",
+            "start_time": 0.0,
+            "end_time": 0.0,
+            "concise": "1句动作指令",
+            "verbose": "2-3句详细描述，包含条件、细节、重点、注意事项、常见错误，不要出现seg、frame等信息"
+          }
+        ]
+      }
+
+      约束：
+      1) 每个章节必须有1句摘要，强调“本章目标”；
+      2) 每个步骤必须同时给出 concise 与 verbose；
+      3) 时间戳必须尽量与输入证据对齐；
+      4) 仅输出 JSON，不要输出其它说明。
+      5) 所有输出内容必须能在输入材料（包含句级转录和补充材料）中找到明确对应的证据（逐句或语义等价）。
+      6) 禁止基于常识、经验或专业知识补充细节。
